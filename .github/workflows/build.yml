@@ -1,0 +1,69 @@
+name: Build FluxCallsBridge LSPosed Module
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Build APK
+        run: |
+          set -euo pipefail
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          JAR="$ANDROID_HOME/platforms/android-35/android.jar"
+          if [ ! -f "$JAR" ]; then
+            SDKMANAGER=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -1)
+            yes | "$SDKMANAGER" "platforms;android-35" >/dev/null
+          fi
+
+          rm -rf build/out
+          mkdir -p build/out/stub build/out/classes build/out/dex
+
+          # Compile compileOnly Xposed API stubs (NOT bundled in classes.dex)
+          find stub/src -name '*.java' > build/out/stub.txt
+          javac --release 11 -d build/out/stub @build/out/stub.txt
+
+          # Compile module hook code
+          find app/src/main/java -name '*.java' > build/out/src.txt
+          javac --release 11 -cp "$JAR:build/out/stub" -d build/out/classes @build/out/src.txt
+
+          # Dex only app classes
+          "$BT/d8" --lib "$JAR" --classpath build/out/stub --min-api 29 --output build/out/dex $(find build/out/classes -name '*.class')
+
+          # Package resources + assets + manifest
+          "$BT/aapt2" compile --dir app/src/main/res -o build/out/res.zip
+          "$BT/aapt2" link -I "$JAR" --manifest app/src/main/AndroidManifest.xml -A app/src/main/assets --min-sdk-version 29 --target-sdk-version 35 -o build/out/unaligned.apk build/out/res.zip
+          (cd build/out/dex && zip -q ../unaligned.apk classes.dex)
+
+          mkdir -p "$RUNNER_TEMP/artifacts"
+          "$BT/zipalign" -f -p 4 build/out/unaligned.apk build/out/aligned.apk
+          keytool -genkeypair -v \
+            -keystore "$RUNNER_TEMP/debug.jks" \
+            -storepass android -keypass android \
+            -alias debug -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=FluxCallsBridge,O=Flux,C=US"
+          "$BT/apksigner" sign \
+            --ks "$RUNNER_TEMP/debug.jks" \
+            --ks-pass pass:android \
+            --ks-key-alias debug \
+            --key-pass pass:android \
+            --out "$RUNNER_TEMP/artifacts/FluxCallsBridge-1.0.0.apk" \
+            build/out/aligned.apk
+          "$BT/apksigner" verify "$RUNNER_TEMP/artifacts/FluxCallsBridge-1.0.0.apk"
+          rm -f "$RUNNER_TEMP/debug.jks"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FluxCallsBridge
+          path: ${{ runner.temp }}/artifacts/
+          if-no-files-found: error

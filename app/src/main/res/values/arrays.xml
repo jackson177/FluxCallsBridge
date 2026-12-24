@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string-array name="xposed_scope">
+        <item>com.whatsapp</item>
+        <item>com.whatsapp.w4b</item>
+        <item>com.wupp.app</item>
+        <item>org.telegram.messenger</item>
+        <item>org.telegram.messenger.web</item>
+        <item>org.thunderdog.challegram</item>
+        <item>com.exteragram.messenger</item>
+        <item>com.instagram.android</item>
+        <item>com.instagram.lite</item>
+    </string-array>
+</resources>
