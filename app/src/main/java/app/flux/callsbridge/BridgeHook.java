@@ -88,6 +88,58 @@ public final class BridgeHook implements IXposedHookLoadPackage {
       XposedBridge.log(TAG + ": failed hooking setFullScreenIntent in " + pkg + ": " + t);
     }
 
+    // 1b. Also strip fullScreenIntent when Notification.Builder.build() returns the notification.
+    try {
+      XposedHelpers.findAndHookMethod(
+          Notification.Builder.class,
+          "build",
+          new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+              try {
+                if (!(param.getResult() instanceof Notification)) return;
+                Notification n = (Notification) param.getResult();
+                if (n != null && isCallNotification(n)) {
+                  n.fullScreenIntent = null;
+                  n.priority = Notification.PRIORITY_MIN;
+                  n.flags &= ~(Notification.FLAG_INSISTENT | 0x80);
+                }
+              } catch (Throwable ignored) {
+              }
+            }
+          });
+    } catch (Throwable t) {
+      XposedBridge.log(TAG + ": failed hooking Builder.build in " + pkg + ": " + t);
+    }
+
+    // 1c. Prevent WA/TG/IG call Activities from waking the screen or showing over the lock screen.
+    try {
+      XC_MethodHook lockScreenHook =
+          new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+              try {
+                if (!(param.thisObject instanceof Activity)) return;
+                String cls = param.thisObject.getClass().getName();
+                if (!isCallClassName(cls)) return;
+                if (param.args != null && param.args.length > 0 && param.args[0] instanceof Boolean) {
+                  if (Boolean.TRUE.equals(param.args[0])) {
+                    param.args[0] = Boolean.FALSE;
+                    XposedBridge.log(TAG + ": blocked lockscreen wake for " + cls);
+                  }
+                }
+              } catch (Throwable ignored) {
+              }
+            }
+          };
+      XposedHelpers.findAndHookMethod(
+          Activity.class, "setShowWhenLocked", boolean.class, lockScreenHook);
+      XposedHelpers.findAndHookMethod(
+          Activity.class, "setTurnScreenOn", boolean.class, lockScreenHook);
+    } catch (Throwable t) {
+      XposedBridge.log(TAG + ": failed hooking lockscreen methods in " + pkg + ": " + t);
+    }
+
     // 2. Downgrade call notifications (even when unlocked) AND trigger redirect once posted.
     XC_MethodHook notifyHook =
         new XC_MethodHook() {
