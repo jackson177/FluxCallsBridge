@@ -24,19 +24,21 @@ import java.util.Locale;
 import java.util.Set;
 
 /**
- * LSPosed hook for WhatsApp, Telegram, and Instagram:
+ * LSPosed hook for WhatsApp, Telegram (standard/web/X), and Instagram:
+ *  - NOTE: Exteragram is intentionally excluded because its built-in Python/Plugin Engine
+ *    trips Safe Mode when LSPosed injects into its process.
  *  1. Suppresses incoming call fullScreenIntent AND downgrades call notifications
  *     (even when unlocked) while preserving Answer/Decline/Mute PendingIntents for Flux Phone.
  *  2. Suppresses duplicate Connection.onShowIncomingCallUi() calls for self-managed VoIP.
- *  3. Detects outgoing & in-conversation call UI launches (via startActivity AND Activity.onResume)
- *     and redirects cleanly to Flux Phone's AppPanel while keeping VoIP audio/mic untouched.
- *  4. Uses safe minimal hooks for Exteragram so its built-in Plugin Engine never triggers Safe Mode.
+ *  3. Redirects outgoing & active calls to Flux Phone's AppPanel both when the call notification
+ *     posts (ensuring AppAlerts.visible is populated before AppPanel opens!) and when a call
+ *     Activity starts or resumes.
  */
 public final class BridgeHook implements IXposedHookLoadPackage {
   private static final String TAG = "FluxCallsBridge";
   private static final String FLUX_PKG = "app.flux.phone";
   private static final String FLUX_APP_PANEL = "app.flux.phone.AppPanel";
-  private static final long REDIRECT_COOLDOWN_MS = 2200L;
+  private static final long REDIRECT_COOLDOWN_MS = 2500L;
 
   private static final Set<String> TARGETS =
       new HashSet<>(
@@ -47,7 +49,6 @@ public final class BridgeHook implements IXposedHookLoadPackage {
               "org.telegram.messenger",
               "org.telegram.messenger.web",
               "org.thunderdog.challegram",
-              "com.exteragram.messenger",
               "com.instagram.android",
               "com.instagram.lite"));
 
@@ -61,8 +62,7 @@ public final class BridgeHook implements IXposedHookLoadPackage {
     }
 
     final String pkg = lpparam.packageName;
-    final boolean isExteragram = "com.exteragram.messenger".equals(pkg);
-    XposedBridge.log(TAG + ": attached to " + pkg + (isExteragram ? " (safe plugin mode)" : ""));
+    XposedBridge.log(TAG + ": attached to " + pkg);
 
     // 1. Suppress full-screen incoming call intents while preserving notification + actions.
     try {
@@ -88,7 +88,7 @@ public final class BridgeHook implements IXposedHookLoadPackage {
       XposedBridge.log(TAG + ": failed hooking setFullScreenIntent in " + pkg + ": " + t);
     }
 
-    // 2. Downgrade call notifications even when screen is unlocked (keeps actions for Flux Phone).
+    // 2. Downgrade call notifications (even when unlocked) AND trigger redirect once posted.
     XC_MethodHook notifyHook =
         new XC_MethodHook() {
           @Override
@@ -111,6 +111,14 @@ public final class BridgeHook implements IXposedHookLoadPackage {
               n.vibrate = null;
               n.flags &= ~(Notification.FLAG_INSISTENT | 0x80);
               XposedBridge.log(TAG + ": silenced/downgraded call notification in " + pkg);
+
+              // Redirect after NotificationListenerService has a moment to populate AppAlerts.visible.
+              if (param.thisObject instanceof NotificationManager) {
+                Object ctxObj = XposedHelpers.getObjectField(param.thisObject, "mContext");
+                if (ctxObj instanceof Context) {
+                  scheduleRedirect(((Context) ctxObj).getApplicationContext(), pkg, 420L);
+                }
+              }
             } catch (Throwable ignored) {
             }
           }
@@ -132,12 +140,6 @@ public final class BridgeHook implements IXposedHookLoadPackage {
           NotificationManager.class, "notify", int.class, Notification.class, notifyHook);
     } catch (Throwable t) {
       XposedBridge.log(TAG + ": failed hooking notify(id,n) in " + pkg + ": " + t);
-    }
-
-    // Exteragram runs its own Python/Plugin engine that triggers Safe Mode if global
-    // Activity/ContextWrapper/Connection hooks are injected. Keep Exteragram on the safe hooks above.
-    if (isExteragram) {
-      return;
     }
 
     // 3. Suppress self-managed Telecom incoming call UI triggers (keeps audio/mic untouched).
@@ -171,7 +173,7 @@ public final class BridgeHook implements IXposedHookLoadPackage {
               }
               Intent intent = (Intent) param.args[0];
               if (!isCallActivityIntent(intent)) return;
-              scheduleRedirect(((Context) param.thisObject).getApplicationContext(), pkg);
+              scheduleRedirect(((Context) param.thisObject).getApplicationContext(), pkg, 650L);
             } catch (Throwable ignored) {
             }
           }
@@ -196,7 +198,7 @@ public final class BridgeHook implements IXposedHookLoadPackage {
       XposedBridge.log(TAG + ": failed hooking startActivityForResult in " + pkg + ": " + t);
     }
 
-    // 5. Also catch Instagram / WhatsApp / Telegram calls started via PendingIntent or in-chat fragments.
+    // 5. Catch Instagram / WhatsApp / Telegram calls started via PendingIntent or in-chat fragments.
     try {
       XposedHelpers.findAndHookMethod(
           Activity.class,
@@ -209,7 +211,7 @@ public final class BridgeHook implements IXposedHookLoadPackage {
                 Activity act = (Activity) param.thisObject;
                 String cls = act.getClass().getName();
                 if (!isCallClassName(cls)) return;
-                scheduleRedirect(act.getApplicationContext(), pkg);
+                scheduleRedirect(act.getApplicationContext(), pkg, 650L);
               } catch (Throwable ignored) {
               }
             }
@@ -219,12 +221,12 @@ public final class BridgeHook implements IXposedHookLoadPackage {
     }
   }
 
-  private static void scheduleRedirect(final Context ctx, final String pkg) {
+  private static void scheduleRedirect(final Context ctx, final String pkg, long delayMs) {
     if (ctx == null) return;
     long now = SystemClock.uptimeMillis();
     if (now - lastRedirectMs < REDIRECT_COOLDOWN_MS) return;
     lastRedirectMs = now;
-    MAIN.postDelayed(() -> redirectToFluxPhone(ctx, pkg), 180L);
+    MAIN.postDelayed(() -> redirectToFluxPhone(ctx, pkg), delayMs);
   }
 
   private static boolean isCallNotification(Notification n) {
@@ -233,7 +235,8 @@ public final class BridgeHook implements IXposedHookLoadPackage {
     if (n.extras != null) {
       if (n.extras.containsKey("android.callType")
           || n.extras.containsKey("android.callPerson")
-          || n.extras.containsKey("android.answerIntent")) {
+          || n.extras.containsKey("android.answerIntent")
+          || n.extras.containsKey("android.hangUpIntent")) {
         return true;
       }
     }
@@ -249,6 +252,7 @@ public final class BridgeHook implements IXposedHookLoadPackage {
         || lower.contains("rtccallintenthandleractivity")
         || lower.contains("igcallactivity")
         || lower.contains("groupcallactivity")
+        || lower.contains("videocallactivity")
         || (lower.contains(".rtc.") && lower.contains("call"));
   }
 
